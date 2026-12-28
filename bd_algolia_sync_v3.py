@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 BD → Algolia sync script
-- Fetches educator accounts directly from BD by membership plan, paging through
-  results (no per-ID probing), so it scales as parent accounts grow.
+- Fetches educator accounts from BD by membership plan (GET /api/v2/user/get,
+  filtered by subscription_id, paged), so parent accounts are never requested
+  and the run scales as parent signups grow.
 - Retries on 429/5xx with exponential backoff
 - Aborts without touching the live index if no educators are found, if too few
-  listing records are built, or if BD requests fail.
+  listing records are built, or if BD returns an unexpected response.
 - Multi-subject support (Sept 2026): each listing record carries a
   `subjects` array = primary subject (BD post category) + up to
   MAX_ADDITIONAL_SUBJECTS from the `additional_subjects` checkbox field.
@@ -184,53 +185,55 @@ def resolve_image_url(raw: str) -> str:
 
 def get_active_educators() -> list:
     """
-    Page through BD accounts on the educator membership plans and keep the
-    active ones. Parent and other non-educator accounts are never requested.
-    Raises if BD returns an unexpected shape, so the run aborts instead of
-    building an empty index.
+    For each educator membership plan, page through BD's /user/get filtered by
+    subscription_id, keeping active accounts. Parent and other non-educator
+    accounts are never requested. Raises if BD returns an unexpected shape, so
+    the run aborts instead of building an empty index.
     """
     users = []
     seen = set()
-    page_cursor = None
 
-    while True:
-        params = {
-            "property":          "subscription_id",
-            "property_value":    ",".join(EDUCATOR_PLAN_IDS),
-            "property_operator": "in",
-            "limit":             BD_PAGE_SIZE,
-        }
-        if page_cursor:
-            params["page"] = page_cursor
+    for plan_id in EDUCATOR_PLAN_IDS:
+        page_cursor = None
+        while True:
+            params = {
+                "property":       "subscription_id",
+                "property_value": plan_id,
+                "limit":          BD_PAGE_SIZE,
+            }
+            if page_cursor:
+                params["page"] = page_cursor
 
-        data = bd_get("/users/get", params=params)
-        msg = data.get("message")
-        if not isinstance(msg, list):
-            raise RuntimeError(f"Unexpected response from /users/get: {str(data)[:200]}")
+            data = bd_get("/user/get", params=params)
+            msg = data.get("message")
+            if not isinstance(msg, list):
+                raise RuntimeError(
+                    f"Unexpected response from /user/get (plan {plan_id}): {str(data)[:200]}"
+                )
 
-        kept_this_page = 0
-        for user in msg:
-            uid = str(user.get("user_id", ""))
-            if not uid or uid in seen:
-                continue
-            seen.add(uid)
-            name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
-            if str(user.get("active", "")) == ACTIVE_USER and name:
-                users.append(user)
-                kept_this_page += 1
+            kept_this_page = 0
+            for user in msg:
+                uid = str(user.get("user_id", ""))
+                if not uid or uid in seen:
+                    continue
+                seen.add(uid)
+                name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
+                if str(user.get("active", "")) == ACTIVE_USER and name:
+                    users.append(user)
+                    kept_this_page += 1
 
-        current     = int(data.get("current_page") or 1)
-        total_pages = int(data.get("total_pages") or 1)
-        total       = data.get("total", "?")
-        print(f"  page {current}/{total_pages}: {len(msg)} accounts, "
-              f"{kept_this_page} active educators (BD total on plans: {total})")
+            current     = int(data.get("current_page") or 1)
+            total_pages = int(data.get("total_pages") or 1)
+            total       = data.get("total", "?")
+            print(f"  plan {plan_id} page {current}/{total_pages}: {len(msg)} accounts, "
+                  f"{kept_this_page} active educators (plan total: {total})")
 
-        next_page = data.get("next_page")
-        if next_page and current < total_pages:
-            page_cursor = next_page
-            time.sleep(0.5)
-        else:
-            break
+            next_page = data.get("next_page")
+            if next_page and current < total_pages:
+                page_cursor = next_page
+                time.sleep(0.5)
+            else:
+                break
 
     return users
 
