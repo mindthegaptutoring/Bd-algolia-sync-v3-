@@ -2,7 +2,9 @@
 """
 Optimized BD → Algolia sync script
 - Retries on 429/5xx with exponential backoff
-- Minimizes sleeps while staying rate-limit safe
+- Aborts without touching the live index if BD returns no educators,
+  too many consecutive probe failures, or too few listing records
+- Paces BD requests (tunable with env vars, see below)
 - Designed for Render cron (hourly or 2-hourly)
 - Multi-subject support (Sept 2026): each listing record carries a
   `subjects` array = primary subject (BD post category) + up to
@@ -29,6 +31,14 @@ ALGOLIA_APP_ID     = os.environ["ALGOLIA_APP_ID"]
 ALGOLIA_WRITE_KEY  = os.environ["ALGOLIA_WRITE_KEY"]
 ALGOLIA_INDEX_NAME = os.environ.get("ALGOLIA_INDEX_NAME", "educators")
 
+# Tunables (optional Render env vars; defaults are safe)
+MAX_USER_ID               = int(os.environ.get("MAX_USER_ID", "300"))
+PROBE_OK_SLEEP            = float(os.environ.get("PROBE_OK_SLEEP", "1.5"))
+PROBE_ERR_SLEEP           = float(os.environ.get("PROBE_ERR_SLEEP", "5.0"))
+LISTING_SLEEP             = float(os.environ.get("LISTING_SLEEP", "3.0"))
+MAX_PROBE_ERRORS_IN_A_ROW = int(os.environ.get("MAX_PROBE_ERRORS_IN_A_ROW", "10"))
+MIN_LISTING_RECORDS       = int(os.environ.get("MIN_LISTING_RECORDS", "50"))
+
 BD_HEADERS = {
     "X-Api-Key":    BD_API_KEY,
     "Content-Type": "application/json",
@@ -37,7 +47,6 @@ BD_HEADERS = {
 LISTING_DATA_ID  = "6"   # Classes & Resources
 LISTING_STATUS   = "1"   # published
 ACTIVE_USER      = "2"   # active member
-MAX_USER_ID      = 300   # probe up to this ID; safe upper bound
 
 MAX_RECORD_BYTES = 9_500
 BIO_CHAR_LIMIT   = 500
@@ -187,24 +196,26 @@ def get_all_active_users(total_members: int) -> list:
     """
     Probe user IDs 1..MAX_USER_ID sequentially.
 
-    FIX: Removed the early-exit based on len(users) >= total_members.
-    BD's total_members count includes admins, blog authors, waitlist, and
-    inactive accounts — all of which get filtered out before appending to
-    `users`. If those excluded accounts have lower IDs than real educators,
-    the counter runs out early and educators at the high end of the ID space
-    are never reached. Now we rely purely on consecutive-miss logic to stop.
+    Stops on 20 consecutive misses (after at least one educator is found).
+    Raises if BD fails MAX_PROBE_ERRORS_IN_A_ROW probes in a row, so a BD
+    outage aborts the run instead of producing an empty or partial index.
     """
     users = []
     consecutive_misses = 0
+    consecutive_errors = 0
+    last_uid = 0
 
     print(f"  (BD reports {total_members} total accounts — used for info only, not as stop condition)")
 
     for uid in range(1, MAX_USER_ID + 1):
+        last_uid = uid
         try:
             data = bd_get("/user/get", params={
                 "property":       "user_id",
                 "property_value": str(uid),
             })
+            consecutive_errors = 0
+
             msg = data.get("message") or []
             user = msg[0] if isinstance(msg, list) and msg else None
 
@@ -215,19 +226,25 @@ def get_all_active_users(total_members: int) -> list:
                 is_active = str(user.get("active", "")) == ACTIVE_USER
                 if is_active and name and sub_id not in ("4", "7"):
                     users.append(user)
-                time.sleep(0.5)
             else:
                 consecutive_misses += 1
-                if len(users) > 0 and consecutive_misses >= 20:
+                if users and consecutive_misses >= 20:
                     print(f"  20 consecutive misses after user_id={uid - 1}, stopping probe.")
                     break
 
-        except Exception as e:
-            print(f"  user_id={uid} error: {e}")
-            consecutive_misses += 1
-            time.sleep(1.0)
+            time.sleep(PROBE_OK_SLEEP)
 
-    print(f"  Probe complete. Last uid checked: {uid}. Active educators found: {len(users)}")
+        except Exception as e:
+            consecutive_errors += 1
+            print(f"  user_id={uid} error: {e}")
+            if consecutive_errors >= MAX_PROBE_ERRORS_IN_A_ROW:
+                raise RuntimeError(
+                    f"BD failed {consecutive_errors} probes in a row (last user_id={uid}). "
+                    f"Aborting so the live index is not replaced."
+                )
+            time.sleep(PROBE_ERR_SLEEP)
+
+    print(f"  Probe complete. Last uid checked: {last_uid}. Active educators found: {len(users)}")
     return users
 
 # ── Listing fetcher ───────────────────────────────────────────────────────────
@@ -409,36 +426,36 @@ def build_listing_record(listing: dict, educator_photo: str = "") -> dict:
     )
 
     record = {
-        "objectID":         f"listing_{gid}",
-        "type":              "listing",
-        "group_id":          gid,
-        "user_id":           str(listing.get("user_id") or ""),
-        "title":             title,
-        "description":       description,
-        "snippet":           snippet,
-        "thumbnail":         thumbnail,
-        "tags":              tags,
-        "category":          primary_subject,
-        "subjects":          subjects,
+        "objectID":            f"listing_{gid}",
+        "type":                "listing",
+        "group_id":            gid,
+        "user_id":             str(listing.get("user_id") or ""),
+        "title":               title,
+        "description":         description,
+        "snippet":             snippet,
+        "thumbnail":           thumbnail,
+        "tags":                tags,
+        "category":            primary_subject,
+        "subjects":            subjects,
         "additional_subjects": additional_subjects,
-        "listing_url":       f"{BD_BASE}/{listing.get('group_filename', '').lstrip('/')}",
-        "post_link":         (listing.get("post_link") or "").strip(),
-        "post_location":     (listing.get("post_location") or "").strip(),
-        "class_rates":       (listing.get("class_rates") or "").strip(),
-        "grades":            grades,
-        "delivery_method":   delivery,
-        "format":            format_val,
-        "duration":          (listing.get("duration") or "").strip(),
-        "scheduling":        scheduling,
-        "prerequisites":     (listing.get("prerequisites") or "").strip(),
-        "cohort_size":       cohort_size,
-        "listing_category":  (listing.get("listing_category") or "").strip(),
-        "last_updated":      listing.get("revision_timestamp", ""),
-        "city":              city,
-        "state":             state,
-        "country":           country,
-        "profile_photo":     educator_photo,
-        "random_rank":       random.randint(1, 1000000),
+        "listing_url":         f"{BD_BASE}/{listing.get('group_filename', '').lstrip('/')}",
+        "post_link":           (listing.get("post_link") or "").strip(),
+        "post_location":       (listing.get("post_location") or "").strip(),
+        "class_rates":         (listing.get("class_rates") or "").strip(),
+        "grades":              grades,
+        "delivery_method":     delivery,
+        "format":              format_val,
+        "duration":            (listing.get("duration") or "").strip(),
+        "scheduling":          scheduling,
+        "prerequisites":       (listing.get("prerequisites") or "").strip(),
+        "cohort_size":         cohort_size,
+        "listing_category":    (listing.get("listing_category") or "").strip(),
+        "last_updated":        listing.get("revision_timestamp", ""),
+        "city":                city,
+        "state":               state,
+        "country":             country,
+        "profile_photo":       educator_photo,
+        "random_rank":         random.randint(1, 1000000),
     }
 
     return enforce_byte_cap(record)
@@ -488,7 +505,11 @@ def main():
     users = get_all_active_users(total_members)
     print(f"{len(users)} active educators found\n")
 
+    if not users:
+        raise SystemExit("ABORT: 0 active educators found. Index NOT replaced.")
+
     listing_records = []
+    listing_errors  = 0
 
     for i, user in enumerate(users, 1):
         uid  = str(user.get("user_id", ""))
@@ -511,11 +532,20 @@ def main():
                     listing_records.append(build_listing_record(listing, educator_photo))
                 print(f"  {len(published)} published listings")
         except Exception as e:
+            listing_errors += 1
             print(f"  listings error for user_id={uid}: {e}")
 
-        time.sleep(3.0)
+        time.sleep(LISTING_SLEEP)
 
     print(f"\n{len(listing_records)} listing records to push")
+    print(f"{listing_errors} educators had listing errors")
+
+    if len(listing_records) < MIN_LISTING_RECORDS:
+        raise SystemExit(
+            f"ABORT: only {len(listing_records)} listings "
+            f"(minimum {MIN_LISTING_RECORDS}). Index NOT replaced."
+        )
+
     print(f"\nReplacing index '{ALGOLIA_INDEX_NAME}' with {len(listing_records)} listings…")
     index.replace_all_objects(listing_records)
     print("Index replaced. Sync complete.")
