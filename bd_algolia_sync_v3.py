@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Optimized BD → Algolia sync script
+BD → Algolia sync script
+- Fetches educator accounts directly from BD by membership plan, paging through
+  results (no per-ID probing), so it scales as parent accounts grow.
 - Retries on 429/5xx with exponential backoff
-- Aborts without touching the live index if BD returns no educators,
-  too many consecutive probe failures, or too few listing records
-- Paces BD requests (tunable with env vars, see below)
-- Designed for Render cron (hourly or 2-hourly)
+- Aborts without touching the live index if no educators are found, if too few
+  listing records are built, or if BD requests fail.
 - Multi-subject support (Sept 2026): each listing record carries a
   `subjects` array = primary subject (BD post category) + up to
   MAX_ADDITIONAL_SUBJECTS from the `additional_subjects` checkbox field.
@@ -31,13 +31,15 @@ ALGOLIA_APP_ID     = os.environ["ALGOLIA_APP_ID"]
 ALGOLIA_WRITE_KEY  = os.environ["ALGOLIA_WRITE_KEY"]
 ALGOLIA_INDEX_NAME = os.environ.get("ALGOLIA_INDEX_NAME", "educators")
 
+# Membership plans whose members are educators (Founding, Basic, Kristen, Kayleigh, IEPro)
+EDUCATOR_PLAN_IDS = [
+    p.strip() for p in os.environ.get("EDUCATOR_PLAN_IDS", "1,2,6,8,10").split(",") if p.strip()
+]
+
 # Tunables (optional Render env vars; defaults are safe)
-MAX_USER_ID               = int(os.environ.get("MAX_USER_ID", "300"))
-PROBE_OK_SLEEP            = float(os.environ.get("PROBE_OK_SLEEP", "1.5"))
-PROBE_ERR_SLEEP           = float(os.environ.get("PROBE_ERR_SLEEP", "5.0"))
-LISTING_SLEEP             = float(os.environ.get("LISTING_SLEEP", "3.0"))
-MAX_PROBE_ERRORS_IN_A_ROW = int(os.environ.get("MAX_PROBE_ERRORS_IN_A_ROW", "10"))
-MIN_LISTING_RECORDS       = int(os.environ.get("MIN_LISTING_RECORDS", "50"))
+BD_PAGE_SIZE        = int(os.environ.get("BD_PAGE_SIZE", "100"))
+LISTING_SLEEP       = float(os.environ.get("LISTING_SLEEP", "3.0"))
+MIN_LISTING_RECORDS = int(os.environ.get("MIN_LISTING_RECORDS", "50"))
 
 BD_HEADERS = {
     "X-Api-Key":    BD_API_KEY,
@@ -162,9 +164,6 @@ def bd_request(method: str, endpoint: str, *, params=None, body=None,
 def bd_get(endpoint: str, params: dict = None) -> dict:
     return bd_request("GET", endpoint, params=params)
 
-def bd_post(endpoint: str, body: dict) -> dict:
-    return bd_request("POST", endpoint, body=body)
-
 # ── Image URL helper ──────────────────────────────────────────────────────────
 
 def resolve_image_url(raw: str) -> str:
@@ -181,70 +180,58 @@ def resolve_image_url(raw: str) -> str:
         return raw
     return f"{BD_BASE}/{raw.lstrip('/')}"
 
-# ── User discovery ────────────────────────────────────────────────────────────
+# ── Educator discovery ────────────────────────────────────────────────────────
 
-def get_total_member_count() -> int:
-    try:
-        data = bd_post("/user/search", {"limit": 1})
-        total = int(data.get("total_members") or 0)
-        return max(total, 0)
-    except Exception as e:
-        print(f"  Could not get total member count, falling back to MAX_USER_ID: {e}")
-        return MAX_USER_ID
-
-def get_all_active_users(total_members: int) -> list:
+def get_active_educators() -> list:
     """
-    Probe user IDs 1..MAX_USER_ID sequentially.
-
-    Stops on 20 consecutive misses (after at least one educator is found).
-    Raises if BD fails MAX_PROBE_ERRORS_IN_A_ROW probes in a row, so a BD
-    outage aborts the run instead of producing an empty or partial index.
+    Page through BD accounts on the educator membership plans and keep the
+    active ones. Parent and other non-educator accounts are never requested.
+    Raises if BD returns an unexpected shape, so the run aborts instead of
+    building an empty index.
     """
     users = []
-    consecutive_misses = 0
-    consecutive_errors = 0
-    last_uid = 0
+    seen = set()
+    page_cursor = None
 
-    print(f"  (BD reports {total_members} total accounts — used for info only, not as stop condition)")
+    while True:
+        params = {
+            "property":          "subscription_id",
+            "property_value":    ",".join(EDUCATOR_PLAN_IDS),
+            "property_operator": "in",
+            "limit":             BD_PAGE_SIZE,
+        }
+        if page_cursor:
+            params["page"] = page_cursor
 
-    for uid in range(1, MAX_USER_ID + 1):
-        last_uid = uid
-        try:
-            data = bd_get("/user/get", params={
-                "property":       "user_id",
-                "property_value": str(uid),
-            })
-            consecutive_errors = 0
+        data = bd_get("/users/get", params=params)
+        msg = data.get("message")
+        if not isinstance(msg, list):
+            raise RuntimeError(f"Unexpected response from /users/get: {str(data)[:200]}")
 
-            msg = data.get("message") or []
-            user = msg[0] if isinstance(msg, list) and msg else None
+        kept_this_page = 0
+        for user in msg:
+            uid = str(user.get("user_id", ""))
+            if not uid or uid in seen:
+                continue
+            seen.add(uid)
+            name = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
+            if str(user.get("active", "")) == ACTIVE_USER and name:
+                users.append(user)
+                kept_this_page += 1
 
-            if user:
-                consecutive_misses = 0
-                name   = f"{user.get('first_name', '')} {user.get('last_name', '')}".strip()
-                sub_id = str(user.get("subscription_id", ""))
-                is_active = str(user.get("active", "")) == ACTIVE_USER
-                if is_active and name and sub_id not in ("4", "7"):
-                    users.append(user)
-            else:
-                consecutive_misses += 1
-                if users and consecutive_misses >= 20:
-                    print(f"  20 consecutive misses after user_id={uid - 1}, stopping probe.")
-                    break
+        current     = int(data.get("current_page") or 1)
+        total_pages = int(data.get("total_pages") or 1)
+        total       = data.get("total", "?")
+        print(f"  page {current}/{total_pages}: {len(msg)} accounts, "
+              f"{kept_this_page} active educators (BD total on plans: {total})")
 
-            time.sleep(PROBE_OK_SLEEP)
+        next_page = data.get("next_page")
+        if next_page and current < total_pages:
+            page_cursor = next_page
+            time.sleep(0.5)
+        else:
+            break
 
-        except Exception as e:
-            consecutive_errors += 1
-            print(f"  user_id={uid} error: {e}")
-            if consecutive_errors >= MAX_PROBE_ERRORS_IN_A_ROW:
-                raise RuntimeError(
-                    f"BD failed {consecutive_errors} probes in a row (last user_id={uid}). "
-                    f"Aborting so the live index is not replaced."
-                )
-            time.sleep(PROBE_ERR_SLEEP)
-
-    print(f"  Probe complete. Last uid checked: {last_uid}. Active educators found: {len(users)}")
     return users
 
 # ── Listing fetcher ───────────────────────────────────────────────────────────
@@ -497,12 +484,8 @@ def main():
     print("Checking index facets…")
     ensure_facets(index)
 
-    print("Getting total member count…")
-    total_members = get_total_member_count()
-    print(f"{total_members} total accounts reported by BD\n")
-
-    print(f"Probing user IDs 1–{MAX_USER_ID}…")
-    users = get_all_active_users(total_members)
+    print(f"Fetching active educators on plans {EDUCATOR_PLAN_IDS}…")
+    users = get_active_educators()
     print(f"{len(users)} active educators found\n")
 
     if not users:
