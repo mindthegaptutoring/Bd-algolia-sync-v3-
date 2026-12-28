@@ -147,7 +147,22 @@ def bd_request(method: str, endpoint: str, *, params=None, body=None,
 
             resp.raise_for_status()
             text = resp.text.strip()
-            return resp.json() if text else {}
+            if not text:
+                return {}
+            try:
+                return resp.json()
+            except ValueError:
+                # BD sent something that is not JSON (often an HTML block,
+                # challenge or login page). Log what arrived, then retry.
+                print(f"  BD returned a non-JSON body on {endpoint} "
+                      f"(attempt {attempt + 1}/{max_retries}): "
+                      f"status={resp.status_code}, "
+                      f"content-type={resp.headers.get('Content-Type', '?')}, "
+                      f"url={resp.url.split('?')[0]}")
+                print(f"  body starts: {text[:200]!r}")
+                delay = base_delay * (2 ** attempt)
+                time.sleep(delay)
+                continue
 
         except HTTPError as e:
             if e.response.status_code == 400 and "users_portfolio_groups" in endpoint:
