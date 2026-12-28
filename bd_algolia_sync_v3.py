@@ -39,7 +39,10 @@ EDUCATOR_PLAN_IDS = [
 
 # Tunables (optional Render env vars; defaults are safe)
 BD_PAGE_SIZE        = int(os.environ.get("BD_PAGE_SIZE", "100"))
-LISTING_SLEEP       = float(os.environ.get("LISTING_SLEEP", "3.0"))
+LISTING_SLEEP       = float(os.environ.get("LISTING_SLEEP", "6.0"))
+PAGE_SLEEP          = float(os.environ.get("PAGE_SLEEP", "2.0"))
+# Base wait after BD blocks or rate-limits a request (doubles each retry)
+BLOCK_BASE_DELAY    = float(os.environ.get("BLOCK_BASE_DELAY", "20"))
 MIN_LISTING_RECORDS = int(os.environ.get("MIN_LISTING_RECORDS", "50"))
 
 BD_HEADERS = {
@@ -140,7 +143,7 @@ def bd_request(method: str, endpoint: str, *, params=None, body=None,
 
             if resp.status_code in (429, 500, 502, 503, 504):
                 jitter = random.uniform(0.5, 1.5)
-                delay = (base_delay * (2 ** attempt)) * jitter
+                delay = (BLOCK_BASE_DELAY * (2 ** attempt)) * jitter
                 print(f"  BD {resp.status_code}, retrying in {delay:.1f}s…")
                 time.sleep(delay)
                 continue
@@ -160,7 +163,7 @@ def bd_request(method: str, endpoint: str, *, params=None, body=None,
                       f"content-type={resp.headers.get('Content-Type', '?')}, "
                       f"url={resp.url.split('?')[0]}")
                 print(f"  body starts: {text[:200]!r}")
-                delay = base_delay * (2 ** attempt)
+                delay = BLOCK_BASE_DELAY * (2 ** attempt)
                 time.sleep(delay)
                 continue
 
@@ -246,7 +249,7 @@ def get_active_educators() -> list:
             next_page = data.get("next_page")
             if next_page and current < total_pages:
                 page_cursor = next_page
-                time.sleep(0.5)
+                time.sleep(PAGE_SLEEP)
             else:
                 break
 
@@ -285,7 +288,7 @@ def get_user_listings(user_id: str) -> list:
 
         if next_page and current < total_pages:
             page_cursor = next_page
-            time.sleep(0.3)
+            time.sleep(PAGE_SLEEP)
         else:
             break
 
