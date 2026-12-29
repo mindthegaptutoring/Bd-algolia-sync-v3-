@@ -43,6 +43,8 @@ LISTING_SLEEP       = float(os.environ.get("LISTING_SLEEP", "6.0"))
 PAGE_SLEEP          = float(os.environ.get("PAGE_SLEEP", "2.0"))
 # Base wait after BD blocks or rate-limits a request (doubles each retry)
 BLOCK_BASE_DELAY    = float(os.environ.get("BLOCK_BASE_DELAY", "20"))
+# Max pages to read in the bulk listing fetch before falling back
+BULK_MAX_PAGES      = int(os.environ.get("BULK_MAX_PAGES", "30"))
 MIN_LISTING_RECORDS = int(os.environ.get("MIN_LISTING_RECORDS", "50"))
 
 BD_HEADERS = {
@@ -498,6 +500,76 @@ def ensure_facets(index) -> None:
 
 # ── Main ──────────────────────────────────────────────────────────────────────
 
+def get_listings_bulk(educator_ids: set):
+    """
+    Try to fetch all published Classes & Resources in one paged pass, filtered
+    by data_id on BD's side and re-checked locally. Returns the matching rows,
+    or None if the bulk call is unusable, so the caller falls back to the
+    per-educator method. Rows from non-educators are dropped.
+    """
+    collected = []
+    page_cursor = None
+    pages = 0
+    while True:
+        params = {
+            "property":       "data_id",
+            "property_value": LISTING_DATA_ID,
+            "limit":          100,
+        }
+        if page_cursor:
+            params["page"] = page_cursor
+
+        try:
+            data = bd_get("/users_portfolio_groups/get", params=params)
+        except Exception as e:
+            print(f"  bulk listing fetch failed: {e}")
+            return None
+
+        msg = data.get("message")
+        if not isinstance(msg, list):
+            print(f"  bulk listing fetch: unexpected response shape: {str(data)[:200]}")
+            return None
+
+        pages += 1
+        for row in msg:
+            if (str(row.get("data_id")) == LISTING_DATA_ID
+                    and str(row.get("group_status")) == LISTING_STATUS
+                    and str(row.get("user_id")) in educator_ids):
+                collected.append(row)
+
+        current     = int(data.get("current_page") or 1)
+        total_pages = int(data.get("total_pages") or 1)
+        next_page   = data.get("next_page")
+
+        if pages >= BULK_MAX_PAGES and current < total_pages:
+            print(f"  bulk listing fetch: over {BULK_MAX_PAGES} pages, falling back")
+            return None
+
+        if next_page and current < total_pages:
+            page_cursor = next_page
+            time.sleep(PAGE_SLEEP)
+        else:
+            break
+
+    if not collected:
+        print("  bulk listing fetch returned no published listings, falling back")
+        return None
+
+    print(f"  bulk listing fetch: {len(collected)} published listings in {pages} page(s)")
+    return collected
+
+def build_records_from_bulk(users: list):
+    educators = {str(u.get("user_id", "")): u for u in users}
+    rows = get_listings_bulk(set(educators))
+    if rows is None:
+        return None
+    records = []
+    for row in rows:
+        user = educators[str(row.get("user_id") or "")]
+        photo = resolve_image_url(user.get("image_main_file") or "")
+        records.append(build_listing_record(row, photo))
+    return records
+
 def main():
     client = SearchClient.create(ALGOLIA_APP_ID, ALGOLIA_WRITE_KEY)
     index  = client.init_index(ALGOLIA_INDEX_NAME)
@@ -512,10 +584,18 @@ def main():
     if not users:
         raise SystemExit("ABORT: 0 active educators found. Index NOT replaced.")
 
-    listing_records = []
-    listing_errors  = 0
+    print("Trying bulk listing fetch…")
+    bulk_records = build_records_from_bulk(users)
+    if bulk_records is not None:
+        listing_records = bulk_records
+        listing_errors  = 0
+        print(f"Bulk fetch used: {len(listing_records)} listing records\n")
+    else:
+        listing_records = []
+        listing_errors  = 0
+        print("Using per-educator listing fetch\n")
 
-    for i, user in enumerate(users, 1):
+    for i, user in enumerate(users if bulk_records is None else [], 1):
         uid  = str(user.get("user_id", ""))
         name = f"{user.get('first_name','')} {user.get('last_name','')}".strip()
         print(f"[{i}/{len(users)}] {name} (user_id={uid})")
