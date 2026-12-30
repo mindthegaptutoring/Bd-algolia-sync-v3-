@@ -34,7 +34,7 @@ ALGOLIA_INDEX_NAME = os.environ.get("ALGOLIA_INDEX_NAME", "educators")
 
 # Membership plans whose members are educators (Founding, Basic, Kristen, Kayleigh, IEPro)
 EDUCATOR_PLAN_IDS = [
-    p.strip() for p in os.environ.get("EDUCATOR_PLAN_IDS", "1,2,6,8,10").split(",") if p.strip()
+    p.strip() for p in os.environ.get("EDUCATOR_PLAN_IDS", "1,2,5,6,8,10").split(",") if p.strip()
 ]
 
 # Tunables (optional Render env vars; defaults are safe)
